@@ -90,6 +90,7 @@ pub mod content_gating;
 pub mod curve_subscriptions_swaps;
 pub mod dynamic_fees;
 pub mod emergency_pause;
+pub mod fee_split;
 pub mod key_merge;
 pub mod payouts;
 pub mod performance_bonds;
@@ -4863,8 +4864,15 @@ fn collect_protocol_trade_fee(
     let net_amount = if trade_fee > 0 {
         let (_, treasury) = read_trade_fee_config(env).ok_or(ContractError::FeeConfigNotSet)?;
         let trade_id = next_trade_id(env)?;
-        credit_treasury_balance(env, trade_fee)?;
-        credit_staking_rewards_pool(env, creator, trade_fee)?;
+        // When the key has a per-key split, route the whole trade fee to the
+        // three destinations atomically. Otherwise keep the legacy treasury +
+        // staking-pool routing.
+        if fee_split::read_config(env, creator).is_some() {
+            fee_split::distribute(env, creator, trade_fee)?;
+        } else {
+            credit_treasury_balance(env, trade_fee)?;
+            credit_staking_rewards_pool(env, creator, trade_fee)?;
+        }
         env.events().publish(
             events::fee_collected_topics_with_trade_id(&treasury, trade_id),
             events::FeeCollectedEvent {
@@ -14570,6 +14578,39 @@ impl CreatorKeysContract {
 
     pub fn get_fee_config(env: Env) -> Option<fee::FeeConfig> {
         read_protocol_fee_config(&env)
+    }
+
+    /// Sets the per-key trade fee split (issue #1514). Admin only.
+    ///
+    /// `treasury_bps + creator_bps + lp_pool_bps` must equal 10 000, otherwise
+    /// the call reverts with [`ContractError::InvalidFeeConfig`].
+    pub fn set_fee_split(
+        env: Env,
+        admin: Address,
+        key_id: Address,
+        treasury_bps: u32,
+        creator_bps: u32,
+        lp_pool_bps: u32,
+    ) -> Result<(), ContractError> {
+        fee_split::set_config(
+            &env,
+            &admin,
+            &key_id,
+            treasury_bps,
+            creator_bps,
+            lp_pool_bps,
+        )
+    }
+
+    /// Read-only view: the per-key fee split allocation and the current
+    /// protocol treasury address.
+    pub fn get_fee_split(env: Env, key_id: Address) -> fee_split::FeeSplitView {
+        fee_split::get_view(&env, &key_id)
+    }
+
+    /// Read-only view: the accumulated LP reward pool balance for `key_id`.
+    pub fn get_lp_pool_fee_balance(env: Env, key_id: Address) -> i128 {
+        fee_split::get_lp_pool_balance(&env, &key_id)
     }
 
     /// Sets the protocol treasury address.
