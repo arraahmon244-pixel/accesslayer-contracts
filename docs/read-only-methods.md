@@ -8,6 +8,21 @@ For fee split math, see [fee-assumptions.md](./fee-assumptions.md). For integrat
 
 ## Quote methods
 
+### `query_price(creator: Address, supply: u64) → Result<i128, ContractError>`
+
+Pure read-only helper that computes the bonding curve price at any given supply step without mutating contract state or requiring authentication (#552).
+
+- **Returns**: Expected price in stroops for the given supply step, matching the exact value the buy function computes for that step (`base_price + slope * supply`).
+- **Authorization**: None required (public read-only query).
+- **Edge cases**:
+  - `supply == 0`: returns the base key price.
+  - `supply == 1`: returns `base_price + slope * 1`.
+  - Mid-range supply (e.g. `supply == 50`): returns `base_price + slope * 50`.
+  - Returns `Err(ContractError::KeyPriceNotSet)` if no key price has been configured.
+  - Returns `Err(ContractError::Overflow)` if supply exceeds `u32::MAX` or calculation overflows.
+
+---
+
 ### `get_buy_quote(creator: Address) → Result<QuoteResponse, ContractError>`
 
 Returns the current quote for purchasing one key for a creator.
@@ -91,11 +106,27 @@ The following invariants are guaranteed for successful quote responses:
 
 ### Units and Precision
 - All monetary values are raw `i128` integers in the base unit (stroops or protocol-defined).
-- No on-chain decimal scaling is performed. Callers should use `get_key_decimals()` for display formatting.
 
----
+## Dynamic Fee Methods
 
-## Aggregated key stats
+### `get_current_fee_bps(key_id: Address) → Result<u32, ContractError>`
+
+Returns the fee in basis points selected for a registered key from its rolling
+24-hour gross volume. It does not write buckets or emit events. Unknown keys
+return `NotRegistered`. Default tiers and 5-minute bucket boundary behavior
+are described in [fee-assumptions.md](./fee-assumptions.md).
+
+### `get_key_rolling_volume(key_id: Address) → Result<i128, ContractError>`
+
+Returns the key's current rolling gross trade volume in raw curve-price base
+units. Expired buckets are ignored without being deleted, so this is read-only.
+
+### `get_volume_brackets() → Vec<VolumeBracket>`
+
+Returns configured brackets, or the default three brackets when none have
+been stored.
+
+## Aggregated Key Stats
 
 ### `get_key_stats(key_id: Address) → Result<KeyStatsView, ContractError>`
 
@@ -140,13 +171,7 @@ Returns the current total supply of keys for `creator`.
 
 - Returns `0` for unregistered creators (no panic).
 - Precision: integer key count; no decimals at the supply level.
-- Equivalent to `read_key_balance` helper output.
 
----
-
-### `get_creator_supply(creator: Address) → Result<u32, ContractError>`
-
-Returns the supply for a registered creator.
 
 - Returns `Err(ContractError::NotRegistered)` for unknown creators — use `get_total_key_supply` if you need a zero-safe fallback.
 
@@ -163,11 +188,30 @@ Returns the number of keys `wallet` holds for `creator`.
 
 ### `get_holder_registry(key_id: Address) → Vec<Address>`
 
-Returns the append-only list of wallet addresses that have held keys for `key_id`.
-An address remains in the list after its balance reaches zero, and subsequent
-purchases or transfers do not add duplicate entries. Keys without a registry
-return an empty vector. Reads of an existing registry extend its persistent
-storage TTL.
+Returns the append-only list of wallet addresses that have held keys for `key_id`
+in exact insertion order. An address remains in the registry after its balance
+reaches zero, and subsequent purchases or transfers do not add duplicate entries.
+Keys without recorded holders return an empty vector. Reads of existing entries
+extend their persistent storage TTL.
+
+For large registries, prefer the indexed O(1) and bounded-range views below.
+
+### `get_holder_registry_count(key_id: Address) → u32`
+
+Returns the total number of wallets recorded in `key_id`'s append-only holder
+registry in O(1).
+
+### `get_holder_registry_at(key_id: Address, index: u32) → Option<Address>`
+
+Returns the wallet address at 0-based insertion `index` in `key_id`'s holder
+registry in O(1), or `None` if `index` is out of bounds.
+
+### `get_holder_registry_range(key_id: Address, start: u32, limit: u32) → Result<Vec<Address>, ContractError>`
+
+Returns up to `limit` wallet addresses starting at 0-based `start` in exact
+insertion order (`1 <= limit <= MAX_HOLDER_REGISTRY_BATCH_SIZE`, returning
+`BatchSizeExceeded` otherwise). Intended for paginated views, dividend snapshots,
+and bounded-batch maintenance.
 
 ---
 
@@ -194,15 +238,15 @@ Returns the number of distinct addresses holding at least one key for `creator`.
 - Decrements when a holder sells their last key.
 
 ---
-
-## Creator profile methods
-
-### `get_creator(creator: Address) → Result<CreatorProfile, ContractError>`
-
 Returns the full profile for a registered creator.
-
 - Returns `Err(ContractError::NotRegistered)` for unregistered creators.
 - `CreatorProfile.supply` equals `get_total_key_supply` output.
+
+### `get_creator_metadata(creator: Address) → CreatorMetadataView`
+
+Returns optional profile metadata independently of the legacy creator profile. If no V1 sidecar exists, `schema_version` is `0`, all string fields are empty, and `social_links` is empty. A stored V1 sidecar returns `schema_version == 1`. This view is stable for both registered and unknown creator addresses and does not migrate or mutate storage.
+
+For field bounds, write authorization, and versioning, see [creator-metadata-versioning.md](./creator-metadata-versioning.md).
 
 ---
 
@@ -248,13 +292,7 @@ Returns `true` if a creator profile exists for `creator`, `false` otherwise.
 ---
 
 ## Fee configuration methods
-
-### `get_protocol_fee_view(env: Env) → ProtocolFeeView`
-
-Returns a non-optional protocol fee configuration snapshot.
-
 | Field | Type | Semantics |
-|---|---|---|
 | `creator_bps` | `u32` | Creator share in basis points (`0–10000`). |
 | `protocol_bps` | `u32` | Protocol share in basis points. |
 | `is_configured` | `bool` | `true` once `set_fee_config` has been called. |
@@ -336,6 +374,17 @@ Returns accrued creator fee balance for the creator's fee recipient after buy ex
 
 ---
 
+### `get_current_milestone(key_id: Address) → Result<(u32, u32), ContractError>`
+
+Returns the active graduated supply milestone tier and the fee currently in effect for `key_id` (#1076).
+
+- Returns `(tier, fee_bps)` where `tier` is the 1-based count of milestone tiers reached (`0` when none) and `fee_bps` is the fee in basis points currently in effect.
+- Tiers are applied in ascending supply order and the fee only ever moves downward, so a supply drop never raises the fee.
+- Returns `Err(ContractError::NotRegistered)` for unregistered keys.
+- Does not mutate state.
+
+---
+
 ### `is_protocol_config_initialized(env: Env) → bool`
 
 Returns `true` if a protocol fee configuration has been stored; `false` otherwise.
@@ -357,7 +406,7 @@ Returns the fixed `PROTOCOL_STATE_VERSION` constant (`1` currently).
 
 ### `get_key_decimals(_env: Env) → u32`
 
-Returns `KEY_DECIMALS` (`7`), matching the standard Soroban token decimal convention.
+Returns `KEY_DECIMALS` (`7`), the precision of the contract's seven-decimal Stellar amount unit (stroops).
 
 - Does not read or mutate storage.
 - Use this to format key amounts for display (divide raw value by `10^7`).
@@ -373,6 +422,14 @@ Returns the configured treasury address, or `None` if not yet set.
 ### `get_protocol_admin(env: Env) → Option<Address>`
 
 Returns the configured protocol admin address, or `None` if not yet set.
+
+---
+
+### `check_lockup(wallet: Address, key_id: Address) → (bool, u64)`
+
+Returns `(locked, seconds_remaining)` for the wallet's investor lock-up on the
+specified key. `seconds_remaining` is zero when no lock-up exists or the
+inclusive unlock timestamp has been reached.
 
 ---
 
@@ -489,8 +546,52 @@ Returns the current reward rate and the timestamp at which it was last set for `
 
 ---
 
+## Liquidity depth read methods (#1133)
+
+### `get_depth(key_id: Address, levels: u32) → LiquidityDepth`
+
+Returns the top `levels` bid and ask price levels with individual and cumulative volume for `key_id`.
+
+- `bids`: Sorted descending (highest bid price first).
+- `asks`: Sorted ascending (lowest ask price first).
+- `cumulative_volume`: Monotonically increasing sum of volume from the top of the book down to that level.
+- When `levels == 0` or no depth exists for `key_id`, returns empty vectors for both bids and asks.
+
+### `get_price_level_volume(key_id: Address, price: i128, side: OrderSide) → i128`
+
+Returns the active volume at a specific price level for `key_id` and `side`. Returns `0` if no volume exists at that level.
+
+---
+
+## Key freeze read methods (#1174)
+
+### `get_key_status(key_id: Address) → KeyStatus`
+
+Returns the current freeze status of `key_id`.
+
+- `KeyStatus::Active`: the key trades normally. This is the value for every key that was never frozen, and after `unfreeze`.
+- `KeyStatus::Frozen`: the key rejects buys, sells and transfers with `ContractError::KeyFrozen`.
+
+### `is_key_frozen(key_id: Address) → bool`
+
+Convenience view over `get_key_status`. Returns `true` only while the key is frozen.
+
+### `get_freeze_log(key_id: Address) → Vec<FreezeLogEntry>`
+
+Returns the append-only audit log of freeze and unfreeze actions for `key_id`, oldest first. Each entry carries:
+
+- `action`: `FreezeAction::Freeze` or `FreezeAction::Unfreeze`.
+- `reason`: the admin-supplied text for a freeze; empty for an unfreeze.
+- `admin_wallet`: the admin that authorized the action.
+- `timestamp`: the ledger timestamp of the action, in seconds.
+
+Returns an empty vector for a key that was never frozen.
+
+---
+
 ## Precision and units
 
-All monetary values (`price`, `creator_fee`, `protocol_fee`, `total_amount`) are raw `i128` integers in the same unit as the stored key price. No decimal conversion is performed on-chain. Off-chain callers should divide by `10^get_key_decimals()` for human-readable display.
+All monetary values (`price`, `creator_fee`, `protocol_fee`, `total_amount`) are raw `i128` integers in the same seven-decimal unit as the stored key price (one unit is `10^-7` XLM). No decimal conversion or asset normalization is performed on-chain. This package has no multi-asset payment-token path. Off-chain callers should divide by `10^get_key_decimals()` for human-readable XLM display.
 
 Basis points fields (`creator_bps`, `protocol_bps`) are in units of `1/10000` (e.g., `1000` = 10%). The sum `creator_bps + protocol_bps` always equals `10000` when a valid fee config is stored.
+
